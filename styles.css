@@ -160,3 +160,25 @@ body {
 
 .fine { color: var(--muted); font-size: 12px; margin: 10px 0 0; text-align: center; }
 .foot { text-align: center; color: var(--muted); font-size: 13px; padding: 18px 0 6px; }
+
+.privacy-notice {
+  margin: 14px 0 0; padding: 10px 12px; border-radius: 12px;
+  background: #fff6e8; border: 1px solid #f0d9b5; color: #6b4a1e;
+  font-size: 14px; text-align: left;
+}
+.access-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; color: var(--muted); font-size: 14px; }
+.access-row input {
+  flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 10px;
+  padding: 9px 12px; font-size: 16px; background: #fff; color: var(--ink);
+}
+.gen-overlay {
+  display: flex; align-items: center; gap: 10px; margin-top: 10px;
+  padding: 10px 12px; border-radius: 12px; background: var(--accent-soft); color: var(--accent-dark);
+  font-size: 14px; font-weight: 600;
+}
+.gen-overlay .spinner { width: 22px; height: 22px; margin: 0; flex: none; }
+.gen-overlay p { margin: 0; }
+.studio-notice {
+  margin: 10px 0 0; padding: 10px 12px; border-radius: 12px;
+  background: #fdecec; border: 1px solid #f2c4c4; color: #8a2d2d; font-size: 14px;
+}

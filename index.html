@@ -7,10 +7,10 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="AI 换发型">
-<meta name="description" content="AI 换发型 Hairstyle Try-On — 上传照片，保留五官与脸型，本地 AI 识别头发与人脸轮廓，免费试戴多款常见发型。照片不会上传。">
+<meta name="description" content="AI 换发型 Hairstyle Try-On — 上传照片，AI 生成新发型，保留五官与脸型。照片会发送到 Cloudflare Workers AI 处理，本应用不保存照片。">
 <title>AI 换发型 · Hairstyle Try-On</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%239c4a6b'/%3E%3Cpath d='M18 44c0-14 6-26 14-26s14 12 14 26c-4-4-7-10-8-16-4 3-8 3-12 0-1 6-4 12-8 16z' fill='white'/%3E%3Ccircle cx='32' cy='38' r='8' fill='white' opacity='.9'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="styles.css?v=4">
+<link rel="stylesheet" href="styles.css?v=6">
 </head>
 <body>
 <div class="topbar">
@@ -22,7 +22,7 @@
   <header class="hero">
     <div class="logo" aria-hidden="true">💇‍♀️</div>
     <h1 id="title">AI 换发型</h1>
-    <p class="subtitle" id="subtitle">上传人像照片，保留原五官和脸型，试试不同新发型</p>
+    <p class="subtitle" id="subtitle">上传人像照片，AI 生成新发型，保留原五官和脸型</p>
   </header>
 
   <section id="home" class="card">
@@ -33,12 +33,17 @@
     <input id="inputCamera" type="file" accept="image/*" capture="user" hidden>
     <input id="inputPhoto" type="file" accept="image/*" hidden>
 
-    <p class="hint" data-t="privacy">所有识别与合成都在手机本地完成，照片不会上传到任何服务器。</p>
+    <p class="privacy-notice" data-t="privacy">照片会发送到 Cloudflare Workers AI 生成新发型，本应用不会保存照片。Cloudflare 将该模型标注为零数据保留。</p>
     <p class="hint small-note" data-t="tips">建议：正面清晰人像、光线均匀、头部完整，效果最自然。</p>
+
+    <label class="access-row">
+      <span data-t="accessLabel">访问码（如有）</span>
+      <input id="accessCode" type="password" autocomplete="off" data-tp="accessPlaceholder" placeholder="输入访问码">
+    </label>
 
     <div class="model-status" id="modelStatus">
       <span class="dot"></span>
-      <span id="modelStatusText" data-t="modelIdle">首次使用需下载约 46 MB 本地 AI 模型（含补全模型）</span>
+      <span id="modelStatusText" data-t="modelIdle">首次使用需下载约 20 MB 本地人脸识别模型</span>
     </div>
   </section>
 
@@ -78,29 +83,12 @@
         <button id="btnToggleOrig" class="chip-btn" type="button">
           <span data-t="showOrig">看原图</span>
         </button>
-        <button id="btnTuneToggle" class="chip-btn" type="button">
-          <span aria-hidden="true">🎛️</span> <span data-t="fineTune">微调</span>
-        </button>
       </div>
-
-      <div id="tunePanel" class="tune-panel hidden">
-        <label class="slider-row">
-          <span data-t="scaleLabel">大小</span>
-          <input id="sliderScale" type="range" min="0.82" max="1.22" step="0.01" value="1.00">
-          <span id="valScale" class="slider-val">100%</span>
-        </label>
-        <label class="slider-row">
-          <span data-t="offsetYLabel">上下位置</span>
-          <input id="sliderOffsetY" type="range" min="-0.15" max="0.15" step="0.005" value="0">
-          <span id="valOffsetY" class="slider-val">0</span>
-        </label>
-        <label class="slider-row">
-          <span data-t="offsetXLabel">左右位置</span>
-          <input id="sliderOffsetX" type="range" min="-0.10" max="0.10" step="0.005" value="0">
-          <span id="valOffsetX" class="slider-val">0</span>
-        </label>
-        <button id="btnResetTune" class="link-btn" type="button" data-t="resetTune">恢复默认位置</button>
+      <div id="genOverlay" class="gen-overlay hidden" role="status" aria-live="polite">
+        <div class="spinner"></div>
+        <p id="genOverlayText">AI 正在生成新发型…</p>
       </div>
+      <p id="studioNotice" class="studio-notice hidden" role="alert"></p>
     </div>
 
     <div class="card picker-card">
@@ -135,7 +123,8 @@
   <footer class="foot">© 2026 Judy Builds Apps</footer>
 </main>
 
-<script src="hairstyles.js?v=4"></script>
-<script type="module" src="app.js?v=4"></script>
+<script src="config.js?v=6"></script>
+<script src="hairstyles.js?v=6"></script>
+<script type="module" src="app.js?v=6"></script>
 </body>
 </html>
