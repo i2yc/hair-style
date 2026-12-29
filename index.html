@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#fcf7fa">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="AI 换发型">
+<meta name="description" content="AI 换发型 Hairstyle Try-On — 上传照片，保留五官与脸型，本地 AI 识别头发与人脸轮廓，免费试戴多款常见发型。照片不会上传。">
+<title>AI 换发型 · Hairstyle Try-On</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%239c4a6b'/%3E%3Cpath d='M18 44c0-14 6-26 14-26s14 12 14 26c-4-4-7-10-8-16-4 3-8 3-12 0-1 6-4 12-8 16z' fill='white'/%3E%3Ccircle cx='32' cy='38' r='8' fill='white' opacity='.9'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css?v=1">
+</head>
+<body>
+<div class="topbar">
+  <a class="brand" href="https://i2yc.github.io/" id="brandLink">Judy Builds Apps</a>
+  <button type="button" class="lang-btn" id="langBtn" aria-label="Switch language">English</button>
+</div>
+
+<main class="app">
+  <header class="hero">
+    <div class="logo" aria-hidden="true">💇‍♀️</div>
+    <h1 id="title">AI 换发型</h1>
+    <p class="subtitle" id="subtitle">上传人像照片，保留原五官和脸型，试试不同新发型</p>
+  </header>
+
+  <section id="home" class="card">
+    <div class="actions">
+      <button id="btnCamera" class="btn btn-primary" type="button"><span class="ico">📷</span> <span data-t="camera">拍照</span></button>
+      <button id="btnPhoto" class="btn btn-secondary" type="button"><span class="ico">🖼️</span> <span data-t="photo">从相册选照片</span></button>
+    </div>
+    <input id="inputCamera" type="file" accept="image/*" capture="user" hidden>
+    <input id="inputPhoto" type="file" accept="image/*" hidden>
+
+    <p class="hint" data-t="privacy">所有识别与合成都在手机本地完成，照片不会上传到任何服务器。</p>
+    <p class="hint small-note" data-t="tips">建议：正面清晰人像、光线均匀、头部完整，效果最自然。</p>
+
+    <div class="model-status" id="modelStatus">
+      <span class="dot"></span>
+      <span id="modelStatusText" data-t="modelIdle">首次使用需下载约 20 MB 本地 AI 模型</span>
+    </div>
+  </section>
+
+  <section id="loading" class="card hidden">
+    <div class="preview-wrap small">
+      <canvas id="loadingCanvas"></canvas>
+      <div class="scanline"></div>
+    </div>
+    <div class="spinner"></div>
+    <p id="loadingText" class="loading-text">正在加载 AI 模型…</p>
+    <div class="progress"><span id="progressBar"></span></div>
+  </section>
+
+  <section id="error" class="card error-card hidden">
+    <div class="err-ico" aria-hidden="true">😕</div>
+    <h2 id="errorTitle">未检测到人脸</h2>
+    <p id="errorText">请上传一张清晰、正面的单人照片再试试。</p>
+    <div class="actions">
+      <button id="btnErrCamera" class="btn btn-primary" type="button"><span class="ico">📷</span> <span data-t="retryCamera">重新拍照</span></button>
+      <button id="btnErrPhoto" class="btn btn-secondary" type="button"><span class="ico">🖼️</span> <span data-t="retryPhoto">重选照片</span></button>
+      <button id="btnErrHome" class="btn btn-ghost" type="button" data-t="backHome">返回首页</button>
+    </div>
+  </section>
+
+  <section id="studio" class="hidden">
+    <div class="card stage-card">
+      <div class="canvas-stage" id="canvasStage">
+        <canvas id="resultCanvas"></canvas>
+        <div class="compare-badge hidden" id="compareBadge" data-t="originalTag">原图</div>
+        <div class="style-badge" id="styleBadge">原图</div>
+      </div>
+
+      <div class="stage-bar">
+        <button id="btnCompare" class="chip-btn" type="button">
+          <span aria-hidden="true">👀</span> <span data-t="holdCompare">按住对比原图</span>
+        </button>
+        <button id="btnToggleOrig" class="chip-btn" type="button">
+          <span data-t="showOrig">看原图</span>
+        </button>
+        <button id="btnTuneToggle" class="chip-btn" type="button">
+          <span aria-hidden="true">🎛️</span> <span data-t="fineTune">微调</span>
+        </button>
+      </div>
+
+      <div id="tunePanel" class="tune-panel hidden">
+        <label class="slider-row">
+          <span data-t="scaleLabel">大小</span>
+          <input id="sliderScale" type="range" min="0.82" max="1.22" step="0.01" value="1.00">
+          <span id="valScale" class="slider-val">100%</span>
+        </label>
+        <label class="slider-row">
+          <span data-t="offsetYLabel">上下位置</span>
+          <input id="sliderOffsetY" type="range" min="-0.15" max="0.15" step="0.005" value="0">
+          <span id="valOffsetY" class="slider-val">0</span>
+        </label>
+        <label class="slider-row">
+          <span data-t="offsetXLabel">左右位置</span>
+          <input id="sliderOffsetX" type="range" min="-0.10" max="0.10" step="0.005" value="0">
+          <span id="valOffsetX" class="slider-val">0</span>
+        </label>
+        <button id="btnResetTune" class="link-btn" type="button" data-t="resetTune">恢复默认位置</button>
+      </div>
+    </div>
+
+    <div class="card picker-card">
+      <div class="picker-head">
+        <h2 class="sec-title" data-t="chooseStyle">选择发型</h2>
+        <div class="filter-pills" id="filterPills">
+          <button type="button" class="pill active" data-cat="all" data-t="catAll">全部</button>
+          <button type="button" class="pill" data-cat="women" data-t="catWomen">女士</button>
+          <button type="button" class="pill" data-cat="men" data-t="catMen">男士</button>
+        </div>
+      </div>
+      <div class="style-grid" id="styleGrid"></div>
+    </div>
+
+    <div class="card color-card">
+      <div class="picker-head">
+        <h2 class="sec-title" data-t="chooseColor">发色</h2>
+        <span class="color-note" id="colorNote">自动匹配原发色</span>
+      </div>
+      <div class="color-row" id="colorRow"></div>
+    </div>
+
+    <div class="card action-card">
+      <div class="actions two-col">
+        <button id="btnSave" class="btn btn-primary" type="button"><span class="ico">💾</span> <span data-t="savePhoto">保存效果图</span></button>
+        <button id="btnNewPhoto" class="btn btn-secondary" type="button"><span class="ico">🔄</span> <span data-t="newPhoto">换一张照片</span></button>
+      </div>
+      <p class="fine" data-t="saveHint">iPhone 用户点击保存后，可在分享菜单选择「存储图像」或长按图片保存。</p>
+    </div>
+  </section>
+
+  <footer class="foot">© 2026 Judy Builds Apps</footer>
+</main>
+
+<script src="hairstyles.js?v=1"></script>
+<script type="module" src="app.js?v=1"></script>
+</body>
+</html>
