@@ -1,4 +1,4 @@
-// AI 换发型 · Hairstyle Try-On · 100% Local In-Browser AI
+// AI 换发型 · Hairstyle Try-On · 100% Local In-Browser AI (v2)
 // Models (Apache-2.0):
 // 1) MediaPipe Face Landmarker (478 3D landmarks) -> models/face_landmarker.task (~3.6 MB)
 // 2) MediaPipe Selfie Multiclass 256x256 Segmenter (bg, hair, body-skin, face-skin, clothes) -> models/selfie_multiclass_256x256.tflite (~15.6 MB)
@@ -8,6 +8,11 @@ const MP_ESM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + MP_VERS
 const MP_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + MP_VERSION + "/wasm";
 const FACE_MODEL = "models/face_landmarker.task";
 const SEG_MODEL = "models/selfie_multiclass_256x256.tflite";
+const ORT_VERSION = "1.21.0";
+const ORT_ESM = "https://cdn.jsdelivr.net/npm/onnxruntime-web@" + ORT_VERSION + "/dist/ort.wasm.min.mjs";
+const ORT_DIST = "https://cdn.jsdelivr.net/npm/onnxruntime-web@" + ORT_VERSION + "/dist/";
+const MIGAN_MODEL = "models/migan_pipeline_v2.onnx";
+const MIGAN_SIZE = 512;
 const MAX_SIDE = 960;
 
 // Standard MediaPipe 36-point face oval contour (clockwise starting at top forehead 10)
@@ -32,10 +37,10 @@ const I18N = {
     photo: "从相册选照片",
     privacy: "所有识别与合成都在手机本地完成，照片不会上传到任何服务器。",
     tips: "建议：正面清晰人像、光线均匀、头部完整，效果最自然。",
-    modelIdle: "首次使用需下载约 20 MB 本地 AI 模型",
+    modelIdle: "首次使用需下载约 46 MB 本地 AI 模型（含补全模型）",
     modelReady: "本地 AI 模型已就绪",
     modelErr: "模型加载失败，请检查网络后重试",
-    loadingModels: "正在加载本地 AI 模型（首次约 20 MB）…",
+    loadingModels: "正在加载本地 AI 模型（首次约 46 MB）…",
     analyzing: "正在识别人脸五官与头发区域…",
     inpainting: "正在清理原发型并准备换发…",
     noFaceTitle: "未检测到人脸",
@@ -74,10 +79,10 @@ const I18N = {
     photo: "Choose from Library",
     privacy: "All face & hair AI runs locally on your device. Photos are never uploaded.",
     tips: "Best results: clear front-facing portrait with good lighting and full head visible.",
-    modelIdle: "First use downloads ~20 MB of local AI models",
+    modelIdle: "First use downloads ~46 MB of local AI models",
     modelReady: "Local AI models ready",
     modelErr: "Failed to load AI models. Check network and retry.",
-    loadingModels: "Loading local AI models (~20 MB first time)…",
+    loadingModels: "Loading local AI models (~46 MB first time)…",
     analyzing: "Detecting face landmarks & hair region…",
     inpainting: "Clearing original hair for try-on…",
     noFaceTitle: "No Face Detected",
@@ -134,16 +139,17 @@ const els = {
 let lang = "zh";
 let faceLandmarker = null;
 let imageSegmenter = null;
+let ortModule = null;
+let miganSession = null;
 let modelsPromise = null;
 
-// Per-photo state
 let state = {
   w: 0, h: 0,
   origCanvas: null,
   cleanBaseCanvas: null,
-  faceRestoreNormal: null, // canvas of original face with alpha mask (non-bangs)
-  faceRestoreBangs: null,  // canvas of original lower face from brows down (bangs)
-  geom: null,              // { foreheadX, foreheadY, chinX, chinY, faceW, faceH, roll, ambientL }
+  faceRestoreNormal: null,
+  faceRestoreBangs: null,
+  geom: null,
   detectedHairRgb: [58, 44, 36],
   activeCat: "all",
   activeStyleId: "bob",
@@ -153,8 +159,8 @@ let state = {
   tune: { scale: 1.0, offsetY: 0, offsetX: 0 }
 };
 
-const rawHairImgCache = new Map();     // styleId -> HTMLImageElement
-const tintedHairCache = new Map();     // "styleId|colorId|rgb" -> HTMLCanvasElement
+const rawHairImgCache = new Map();
+const tintedHairCache = new Map();
 
 function t(key) { return (I18N[lang] && I18N[lang][key]) || I18N.zh[key] || key; }
 
@@ -220,6 +226,18 @@ async function ensureModels() {
       outputConfidenceMasks: true
     });
 
+    setProgress(76, t("loadingModels"));
+    // Load MI-GAN neural inpainting model (MIT license) via onnxruntime-web; non-fatal fallback if device is low-RAM
+    try {
+      ortModule = await import(ORT_ESM);
+      ortModule.env.wasm.wasmPaths = ORT_DIST;
+      ortModule.env.wasm.numThreads = 1;
+      miganSession = await ortModule.InferenceSession.create(MIGAN_MODEL, { executionProviders: ["wasm"] });
+    } catch (e) {
+      console.warn("MI-GAN unavailable, falling back to pull-push inpainting:", e);
+      miganSession = null;
+    }
+
     els.modelStatus.classList.add("ready");
     els.modelStatus.classList.remove("error");
     els.modelStatusText.textContent = t("modelReady");
@@ -266,14 +284,31 @@ async function loadImageToCanvas(file) {
   return c;
 }
 
-// Fast separable box blur for Float32Array (works identically on iPhone Safari without ctx.filter)
+function upsampleMask(rawArr, mw, mh, w, h) {
+  const out = new Float32Array(w * h);
+  if (mw === w && mh === h) { out.set(rawArr); return out; }
+  for (let y = 0; y < h; y++) {
+    const sy = (y + 0.5) * (mh / h) - 0.5;
+    const y0 = Math.max(0, Math.floor(sy)), y1 = Math.min(mh - 1, y0 + 1);
+    const fy = Math.max(0, sy - y0);
+    for (let x = 0; x < w; x++) {
+      const sx = (x + 0.5) * (mw / w) - 0.5;
+      const x0 = Math.max(0, Math.floor(sx)), x1 = Math.min(mw - 1, x0 + 1);
+      const fx = Math.max(0, sx - x0);
+      const v00 = rawArr[y0 * mw + x0], v10 = rawArr[y0 * mw + x1];
+      const v01 = rawArr[y1 * mw + x0], v11 = rawArr[y1 * mw + x1];
+      out[y * w + x] = v00 * (1 - fx) * (1 - fy) + v10 * fx * (1 - fy) + v01 * (1 - fx) * fy + v11 * fx * fy;
+    }
+  }
+  return out;
+}
+
 function boxBlurFloat(src, w, h, radius) {
   if (radius < 1) return src;
   const tmp = new Float32Array(w * h);
   const dst = new Float32Array(w * h);
   const r = Math.round(radius);
   const diam = 2 * r + 1;
-
   for (let y = 0; y < h; y++) {
     const row = y * w;
     let sum = 0;
@@ -298,7 +333,6 @@ function boxBlurFloat(src, w, h, radius) {
   return dst;
 }
 
-// Fast separable max dilation for Float32Array
 function dilateFloat(src, w, h, radius) {
   if (radius < 1) return src;
   const r = Math.round(radius);
@@ -324,7 +358,6 @@ function dilateFloat(src, w, h, radius) {
   return dst;
 }
 
-// Rasterize polygon points into a Float32Array (0..1)
 function rasterizePolyMask(w, h, points, blurRadius) {
   const mc = document.createElement("canvas");
   mc.width = w; mc.height = h;
@@ -346,10 +379,79 @@ function rasterizePolyMask(w, h, points, blurRadius) {
   return mask;
 }
 
-// Multi-scale Pull-Push Inpainting (Burt-Adelson pyramid) to cleanly erase original hair
-function inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, faceOvalMask) {
+// Neural inpainting via MI-GAN (MIT license, 512x512 on-device WASM)
+async function runMiganInpaint(origCanvas, origData, w, h, eraseMask) {
+  if (!miganSession || !ortModule) return null;
+  const S = MIGAN_SIZE;
+  // Resize image to S x S
+  const sc = document.createElement("canvas");
+  sc.width = S; sc.height = S;
+  const sctx = sc.getContext("2d", { willReadFrequently: true });
+  sctx.drawImage(origCanvas, 0, 0, S, S);
+  const sData = sctx.getImageData(0, 0, S, S).data;
+
+  // Build CHW uint8 image [1, 3, S, S] and mask [1, 1, S, S] (255 = known, 0 = hole to inpaint)
+  const imgBuf = new Uint8Array(3 * S * S);
+  const maskBuf = new Uint8Array(S * S);
+  const plane = S * S;
+  for (let y = 0; y < S; y++) {
+    const oy = Math.min(h - 1, Math.floor((y + 0.5) * h / S));
+    for (let x = 0; x < S; x++) {
+      const ox = Math.min(w - 1, Math.floor((x + 0.5) * w / S));
+      const si = (y * S + x) * 4;
+      const pi = y * S + x;
+      imgBuf[pi] = sData[si];
+      imgBuf[plane + pi] = sData[si + 1];
+      imgBuf[2 * plane + pi] = sData[si + 2];
+      // Threshold 0.25 so even soft wispy original hair halo is cleanly inpainted
+      maskBuf[pi] = eraseMask[oy * w + ox] > 0.25 ? 0 : 255;
+    }
+  }
+
+  const feeds = {
+    image: new ortModule.Tensor("uint8", imgBuf, [1, 3, S, S]),
+    mask: new ortModule.Tensor("uint8", maskBuf, [1, 1, S, S])
+  };
+  const out = await miganSession.run(feeds);
+  const resData = out.result.data; // uint8 [1, 3, S, S]
+
+  // Put S x S result into canvas and upscale smoothly back to (w, h)
+  const rc = document.createElement("canvas");
+  rc.width = S; rc.height = S;
+  const rctx = rc.getContext("2d");
+  const rImg = rctx.createImageData(S, S);
+  const rd = rImg.data;
+  for (let i = 0; i < plane; i++) {
+    rd[i * 4] = resData[i];
+    rd[i * 4 + 1] = resData[plane + i];
+    rd[i * 4 + 2] = resData[2 * plane + i];
+    rd[i * 4 + 3] = 255;
+  }
+  rctx.putImageData(rImg, 0, 0);
+
+  const uc = document.createElement("canvas");
+  uc.width = w; uc.height = h;
+  const uctx = uc.getContext("2d", { willReadFrequently: true });
+  uctx.drawImage(rc, 0, 0, w, h);
+  const upData = uctx.getImageData(0, 0, w, h).data;
+
+  // Composite MI-GAN pixels ONLY inside eraseMask so untouched original photo stays 100% razor sharp!
+  const outPixels = new Uint8ClampedArray(origData.length);
+  for (let i = 0; i < w * h; i++) {
+    const m = eraseMask[i];
+    outPixels[i * 4]     = Math.round(origData[i * 4]     * (1 - m) + upData[i * 4]     * m);
+    outPixels[i * 4 + 1] = Math.round(origData[i * 4 + 1] * (1 - m) + upData[i * 4 + 1] * m);
+    outPixels[i * 4 + 2] = Math.round(origData[i * 4 + 2] * (1 - m) + upData[i * 4 + 2] * m);
+    outPixels[i * 4 + 3] = 255;
+  }
+  return outPixels;
+}
+
+// Class-aware Multi-scale Pull-Push Inpainting:
+// Excludes face-skin pixels as background sources so skin NEVER bleeds outward onto the background
+// around the head, and fills strictly inside the upper face oval with forehead skin color.
+function inpaintClassAware(origData, w, h, eraseMask, faceSkinMask, strictFaceMask, foreheadSkinRgb) {
   const n = w * h;
-  // Build level 0: known pixels have weight 1, erased hair pixels have weight 0
   const levels = [];
   const l0 = {
     w, h,
@@ -359,7 +461,9 @@ function inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, faceOvalMas
     a: new Float32Array(n)
   };
   for (let i = 0; i < n; i++) {
-    const k = eraseMask[i] < 0.18 ? 1.0 : 0.0;
+    // Only non-erased AND non-face-skin pixels act as background/clothes fill sources!
+    const isKnownSource = (eraseMask[i] < 0.16) && (!faceSkinMask || faceSkinMask[i] < 0.35) && (!strictFaceMask || strictFaceMask[i] < 0.25);
+    const k = isKnownSource ? 1.0 : 0.0;
     l0.r[i] = origData[i * 4] * k;
     l0.g[i] = origData[i * 4 + 1] * k;
     l0.b[i] = origData[i * 4 + 2] * k;
@@ -367,7 +471,6 @@ function inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, faceOvalMas
   }
   levels.push(l0);
 
-  // Pull phase (downsample by 2x until tiny)
   while (levels[levels.length - 1].w > 2 || levels[levels.length - 1].h > 2) {
     const prev = levels[levels.length - 1];
     const nw = Math.max(1, Math.ceil(prev.w / 2));
@@ -389,9 +492,9 @@ function inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, faceOvalMas
         const wa = a00 + a10 + a01 + a11;
         const idx = y * nw + x;
         if (wa > 1e-5) {
-          next.r[idx] = (prev.r[i00]*a00 + prev.r[i10]*a10 + prev.r[i01]*a01 + prev.r[i11]*a11) / wa;
-          next.g[idx] = (prev.g[i00]*a00 + prev.g[i10]*a10 + prev.g[i01]*a01 + prev.g[i11]*a11) / wa;
-          next.b[idx] = (prev.b[i00]*a00 + prev.b[i10]*a10 + prev.b[i01]*a01 + prev.b[i11]*a11) / wa;
+          next.r[idx] = (prev.r[i00] * a00 + prev.r[i10] * a10 + prev.r[i01] * a01 + prev.r[i11] * a11) / wa;
+          next.g[idx] = (prev.g[i00] * a00 + prev.g[i10] * a10 + prev.g[i01] * a01 + prev.g[i11] * a11) / wa;
+          next.b[idx] = (prev.b[i00] * a00 + prev.b[i10] * a10 + prev.b[i01] * a01 + prev.b[i11] * a11) / wa;
           next.a[idx] = Math.min(1.0, wa * 0.25);
         }
       }
@@ -399,7 +502,6 @@ function inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, faceOvalMas
     levels.push(next);
   }
 
-  // Push phase (upsample coarse -> fine for missing pixels)
   for (let lv = levels.length - 2; lv >= 0; lv--) {
     const fine = levels[lv];
     const coarse = levels[lv + 1];
@@ -413,14 +515,12 @@ function inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, faceOvalMas
         const cx = Math.min(coarse.w - 1, (x + 0.5) * (coarse.w / fine.w) - 0.5);
         const cx0 = Math.max(0, Math.floor(cx)), cx1 = Math.min(coarse.w - 1, cx0 + 1);
         const fx = Math.max(0, cx - cx0);
-
         const c00 = cy0 * coarse.w + cx0, c10 = cy0 * coarse.w + cx1;
         const c01 = cy1 * coarse.w + cx0, c11 = cy1 * coarse.w + cx1;
         const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
         const cr = coarse.r[c00] * w00 + coarse.r[c10] * w10 + coarse.r[c01] * w01 + coarse.r[c11] * w11;
         const cg = coarse.g[c00] * w00 + coarse.g[c10] * w10 + coarse.g[c01] * w01 + coarse.g[c11] * w11;
         const cb = coarse.b[c00] * w00 + coarse.b[c10] * w10 + coarse.b[c01] * w01 + coarse.b[c11] * w11;
-
         const fa = fine.a[idx];
         fine.r[idx] = fine.r[idx] * fa + (1 - fa) * cr;
         fine.g[idx] = fine.g[idx] * fa + (1 - fa) * cg;
@@ -430,10 +530,9 @@ function inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, faceOvalMas
     }
   }
 
-  // Smooth the filled region slightly with 3 Jacobi passes + blend smoothly via eraseMask
   const rBuf = l0.r, gBuf = l0.g, bBuf = l0.b;
   const rTmp = new Float32Array(n), gTmp = new Float32Array(n), bTmp = new Float32Array(n);
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < 4; pass++) {
     for (let y = 1; y < h - 1; y++) {
       const row = y * w;
       for (let x = 1; x < w - 1; x++) {
@@ -454,10 +553,10 @@ function inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, faceOvalMas
   for (let i = 0; i < n; i++) {
     const m = eraseMask[i];
     let ir = rBuf[i], ig = gBuf[i], ib = bBuf[i];
-    // If inside upper forehead oval, gently nudge erased hair toward forehead skin color
-    const fm = faceOvalMask ? faceOvalMask[i] : 0;
-    if (fm > 0.08 && m > 0.08 && foreheadSkinRgb) {
-      const sk = Math.min(0.88, fm * 0.92);
+    // STRICTLY inside the true face oval only, blend erased forehead/bangs hair with forehead skin color!
+    const fm = strictFaceMask ? strictFaceMask[i] : 0;
+    if (fm > 0.15 && m > 0.08 && foreheadSkinRgb) {
+      const sk = Math.min(0.95, fm);
       ir = ir * (1 - sk) + foreheadSkinRgb[0] * sk;
       ig = ig * (1 - sk) + foreheadSkinRgb[1] * sk;
       ib = ib * (1 - sk) + foreheadSkinRgb[2] * sk;
@@ -470,31 +569,41 @@ function inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, faceOvalMas
   return out;
 }
 
-// Sample user's natural hair color (30th-70th percentile luminance to skip highlights/shadows)
+// Sample user's natural hair color from high-confidence hair pixels (20th-55th percentile luminance)
+// so highlights and background bleed don't wash out dark or salt-and-pepper hair!
 function detectHairColor(origData, hairMask, n) {
   const samples = [];
-  const step = Math.max(1, Math.floor(n / 12000));
+  const step = Math.max(1, Math.floor(n / 15000));
   for (let i = 0; i < n; i += step) {
-    if (hairMask[i] > 0.65) {
+    if (hairMask[i] > 0.78) {
       const r = origData[i * 4], g = origData[i * 4 + 1], b = origData[i * 4 + 2];
       const l = 0.299 * r + 0.587 * g + 0.114 * b;
       samples.push({ r, g, b, l });
     }
   }
-  if (samples.length < 25) return [54, 40, 32]; // fallback natural dark brown
+  if (samples.length < 25) {
+    // Fallback to lower threshold if user has very short hair
+    for (let i = 0; i < n; i += step) {
+      if (hairMask[i] > 0.55) {
+        const r = origData[i * 4], g = origData[i * 4 + 1], b = origData[i * 4 + 2];
+        const l = 0.299 * r + 0.587 * g + 0.114 * b;
+        samples.push({ r, g, b, l });
+      }
+    }
+  }
+  if (samples.length < 15) return [52, 38, 30];
   samples.sort((a, b) => a.l - b.l);
-  const lo = Math.floor(samples.length * 0.25);
-  const hi = Math.max(lo + 1, Math.floor(samples.length * 0.70));
+  const lo = Math.floor(samples.length * 0.20);
+  const hi = Math.max(lo + 1, Math.floor(samples.length * 0.55));
   let sr = 0, sg = 0, sb = 0;
   for (let i = lo; i < hi; i++) { sr += samples[i].r; sg += samples[i].g; sb += samples[i].b; }
   const cnt = hi - lo;
   return [Math.round(sr / cnt), Math.round(sg / cnt), Math.round(sb / cnt)];
 }
 
-// Sample median forehead skin color for clean bangs removal
 function detectForeheadSkin(origData, w, h, lm) {
   const fx = lm[10].x * w;
-  const fy = (lm[10].y * 0.45 + lm[9].y * 0.55) * h; // mid-forehead above bridge of nose
+  const fy = (lm[10].y * 0.35 + lm[9].y * 0.65) * h;
   const rad = Math.max(6, Math.round(Math.hypot((lm[454].x - lm[234].x) * w, (lm[454].y - lm[234].y) * h) * 0.08));
   const rs = [], gs = [], bs = [];
   for (let y = Math.max(0, Math.round(fy - rad)); y < Math.min(h, Math.round(fy + rad)); y++) {
@@ -509,7 +618,6 @@ function detectForeheadSkin(origData, w, h, lm) {
   return [rs[mid], gs[mid], bs[mid]];
 }
 
-// Build masked face restoration canvas (original untouched pixels with feathered alpha)
 function buildFaceRestoreCanvas(origCanvas, maskFloat) {
   const w = origCanvas.width, h = origCanvas.height;
   const c = document.createElement("canvas");
@@ -528,7 +636,6 @@ function buildFaceRestoreCanvas(origCanvas, maskFloat) {
   return c;
 }
 
-// Load hairstyle PNG on demand
 function loadHairImg(style) {
   if (rawHairImgCache.has(style.id)) return Promise.resolve(rawHairImgCache.get(style.id));
   return new Promise((resolve, reject) => {
@@ -540,7 +647,9 @@ function loadHairImg(style) {
   });
 }
 
-// Recolor photorealistic hair texture while preserving strand highlights & shadows
+// High-contrast, luminance-preserving recoloring:
+// Clamps rel strictly to [0.10, 1.48] so edge/hairline pixels NEVER glow white,
+// and boosts strand shadow/highlight depth so dark, brown, blonde, and gray hair all look rich & textured!
 function getTintedHairCanvas(style, img, targetRgb) {
   const key = style.id + "|" + targetRgb.join(",");
   if (tintedHairCache.has(key)) return tintedHairCache.get(key);
@@ -554,23 +663,22 @@ function getTintedHairCanvas(style, img, targetRgb) {
   const d = id.data;
 
   const [mR, mG, mB] = style.meanRgb;
-  const meanL = Math.max(0.15, 0.299 * mR + 0.587 * mG + 0.114 * mB);
+  const meanL = Math.max(0.18, 0.299 * mR + 0.587 * mG + 0.114 * mB);
   const [tR, tG, tB] = targetRgb;
   const tL = (0.299 * tR + 0.587 * tG + 0.114 * tB) / 255;
 
-  // Slightly adapt contrast & specular highlight based on darkness of target hair color
-  const isDark = tL < 0.22;
-  const gamma = isDark ? 1.12 : (tL > 0.55 ? 0.78 : 0.92);
-  const specBoost = isDark ? 42 : 28;
+  // Higher contrast gamma keeps realistic dark roots/grooves between strands even for gray/light hair!
+  const gamma = tL < 0.22 ? 1.25 : (tL > 0.55 ? 0.92 : 1.15);
+  const specBoost = tL < 0.25 ? 36 : 22;
 
   for (let i = 0; i < d.length; i += 4) {
     const a = d[i + 3];
     if (a === 0) continue;
     const L = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
-    const rel = Math.max(0.06, Math.min(2.3, L / meanL));
+    const rel = Math.max(0.10, Math.min(1.48, L / meanL));
     const shade = Math.pow(rel, gamma);
     const af = a / 255;
-    const spec = rel > 1.25 ? (rel - 1.25) * specBoost * af * af : 0;
+    const spec = (rel > 1.22 && af > 0.85) ? (rel - 1.22) * specBoost * af : 0;
     d[i]     = Math.max(0, Math.min(255, Math.round(tR * shade + spec)));
     d[i + 1] = Math.max(0, Math.min(255, Math.round(tG * shade + spec)));
     d[i + 2] = Math.max(0, Math.min(255, Math.round(tB * shade + spec)));
@@ -605,38 +713,38 @@ async function renderResult() {
   const targetRgb = getActiveTargetRgb();
   const tinted = getTintedHairCanvas(style, hairImg, targetRgb);
 
-  // 1. Draw clean hair-removed base image
+  // 1. Clean hair-removed base image
   ctx.drawImage(state.cleanBaseCanvas, 0, 0);
 
-  // 2. Fit hairstyle accurately to user's head geometry
+  // 2. Fit hairstyle to the true skull width, center, and roll angle
   const g = state.geom;
   const WIG = tinted.width;
   const wigFaceW = style.faceWidth * WIG;
   const wigFaceH = (style.chinY - style.hairlineY) * WIG;
 
-  let scaleX = (g.faceW / wigFaceW) * state.tune.scale;
+  const targetW = style.isTight ? g.skullW : g.headW;
+  let scaleX = (targetW / wigFaceW) * state.tune.scale;
   let scaleY = (g.faceH / wigFaceH) * state.tune.scale;
-  // Keep natural proportions by clamping aspect ratio divergence
   const ratio = scaleY / scaleX;
-  if (ratio > 1.14) scaleY = scaleX * 1.14;
-  if (ratio < 0.88) scaleY = scaleX * 0.88;
+  if (ratio > 1.12) scaleY = scaleX * 1.12;
+  if (ratio < 0.86) scaleY = scaleX * 0.86;
 
-  // Slightly lift anchor by ~1.5% of faceH so hairline sits naturally
-  const anchorX = g.foreheadX + state.tune.offsetX * g.faceW;
-  const anchorY = g.foreheadY + (0.015 + state.tune.offsetY) * g.faceH;
+  // Tight short styles sit slightly snugger on the hairline
+  const yNudge = style.isTight ? 0.032 : 0.018;
+  const anchorX = g.anchorX + state.tune.offsetX * g.headW;
+  const anchorY = g.anchorY + (yNudge + state.tune.offsetY) * g.faceH;
 
   ctx.save();
   ctx.translate(anchorX, anchorY);
   ctx.rotate(g.roll);
   ctx.scale(scaleX, scaleY);
-  // Subtle contact shadow for realism
-  ctx.shadowColor = "rgba(20, 12, 10, 0.16)";
-  ctx.shadowBlur = 8;
-  ctx.shadowOffsetY = 3;
+  ctx.shadowColor = "rgba(18, 12, 10, 0.14)";
+  ctx.shadowBlur = 6;
+  ctx.shadowOffsetY = 2;
   ctx.drawImage(tinted, -style.cx * WIG, -style.hairlineY * WIG);
   ctx.restore();
 
-  // 3. Restore 100% original untouched face pixels ON TOP so facial features & jawline never change!
+  // 3. Restore 100% original untouched face pixels (softly feathered at upper forehead, crisp on features/jaw)
   const faceLayer = style.hasBangs ? state.faceRestoreBangs : state.faceRestoreNormal;
   if (faceLayer) {
     ctx.drawImage(faceLayer, 0, 0);
@@ -650,7 +758,8 @@ async function renderResult() {
     targetRgb,
     detectedHairRgb: state.detectedHairRgb,
     rollDeg: +(g.roll * 180 / Math.PI).toFixed(1),
-    faceW: Math.round(g.faceW),
+    headW: Math.round(g.headW),
+    skullW: Math.round(g.skullW),
     faceH: Math.round(g.faceH)
   };
 }
@@ -724,7 +833,6 @@ async function handleFile(file) {
     return;
   }
 
-  // Draw loading preview
   els.loadingCanvas.width = origCanvas.width;
   els.loadingCanvas.height = origCanvas.height;
   els.loadingCanvas.getContext("2d").drawImage(origCanvas, 0, 0);
@@ -739,7 +847,6 @@ async function handleFile(file) {
   }
 
   setProgress(86, t("analyzing"));
-  // Yield one frame so UI updates
   await new Promise((r) => setTimeout(r, 30));
 
   const w = origCanvas.width, h = origCanvas.height;
@@ -754,43 +861,40 @@ async function handleFile(file) {
   const lm = flRes.faceLandmarks[0];
   const pt = (idx) => ({ x: lm[idx].x * w, y: lm[idx].y * h });
 
-  // Head geometry
   const pForehead = pt(10);
   const pChin = pt(152);
   const pLeftEdge = pt(234);
   const pRightEdge = pt(454);
+  const pLeftTemple = pt(127);
+  const pRightTemple = pt(356);
   const pLeftEye = { x: (lm[33].x + lm[133].x) * 0.5 * w, y: (lm[33].y + lm[133].y) * 0.5 * h };
   const pRightEye = { x: (lm[263].x + lm[362].x) * 0.5 * w, y: (lm[263].y + lm[362].y) * 0.5 * h };
 
   const roll = Math.atan2(pRightEye.y - pLeftEye.y, pRightEye.x - pLeftEye.x);
   const faceW = Math.hypot(pRightEdge.x - pLeftEdge.x, pRightEdge.y - pLeftEdge.y);
+  const templeW = Math.hypot(pRightTemple.x - pLeftTemple.x, pRightTemple.y - pLeftTemple.y);
+  const headW = Math.max(faceW, templeW * 1.03);
+  const skullW = Math.max(faceW * 1.05, templeW * 1.08);
   const faceH = Math.hypot(pChin.x - pForehead.x, pChin.y - pForehead.y);
+
+  // Center the wig horizontally on the skull (midpoint of temples/ears projected along head up-axis)
+  // so slight head yaw never shifts the hair off-center!
+  const skullMidX = (pLeftTemple.x + pRightTemple.x + pLeftEdge.x + pRightEdge.x) * 0.25;
+  const skullMidY = (pLeftTemple.y + pRightTemple.y + pLeftEdge.y + pRightEdge.y) * 0.25;
+  const upX = Math.sin(roll), upY = -Math.cos(roll);
+  const foreheadUpDist = (pForehead.x - skullMidX) * upX + (pForehead.y - skullMidY) * upY;
+  const axisForeheadX = skullMidX + upX * foreheadUpDist;
+  const axisForeheadY = skullMidY + upY * foreheadUpDist;
+  const anchorX = axisForeheadX * 0.65 + pForehead.x * 0.35;
+  const anchorY = axisForeheadY * 0.65 + pForehead.y * 0.35;
 
   // Run Selfie Multiclass Segmenter (0=bg, 1=hair, 2=body-skin, 3=face-skin, 4=clothes, 5=others)
   const segRes = imageSegmenter.segment(origCanvas);
   let hairMask = new Float32Array(w * h);
-  if (segRes && segRes.confidenceMasks && segRes.confidenceMasks.length > 1) {
-    const rawHair = segRes.confidenceMasks[1].getAsFloat32Array();
-    const mw = segRes.confidenceMasks[1].width;
-    const mh = segRes.confidenceMasks[1].height;
-    if (mw === w && mh === h) {
-      hairMask.set(rawHair);
-    } else {
-      // Bilinear upsample mask to canvas resolution
-      for (let y = 0; y < h; y++) {
-        const sy = (y + 0.5) * (mh / h) - 0.5;
-        const y0 = Math.max(0, Math.floor(sy)), y1 = Math.min(mh - 1, y0 + 1);
-        const fy = Math.max(0, sy - y0);
-        for (let x = 0; x < w; x++) {
-          const sx = (x + 0.5) * (mw / w) - 0.5;
-          const x0 = Math.max(0, Math.floor(sx)), x1 = Math.min(mw - 1, x0 + 1);
-          const fx = Math.max(0, sx - x0);
-          const v00 = rawHair[y0 * mw + x0], v10 = rawHair[y0 * mw + x1];
-          const v01 = rawHair[y1 * mw + x0], v11 = rawHair[y1 * mw + x1];
-          hairMask[y * w + x] = v00 * (1 - fx) * (1 - fy) + v10 * fx * (1 - fy) + v01 * (1 - fx) * fy + v11 * fx * fy;
-        }
-      }
-    }
+  let faceSkinMask = new Float32Array(w * h);
+  if (segRes && segRes.confidenceMasks && segRes.confidenceMasks.length > 3) {
+    hairMask = upsampleMask(segRes.confidenceMasks[1].getAsFloat32Array(), segRes.confidenceMasks[1].width, segRes.confidenceMasks[1].height, w, h);
+    faceSkinMask = upsampleMask(segRes.confidenceMasks[3].getAsFloat32Array(), segRes.confidenceMasks[3].width, segRes.confidenceMasks[3].height, w, h);
     segRes.close();
   }
 
@@ -801,75 +905,93 @@ async function handleFile(file) {
   const detectedHairRgb = detectHairColor(origData, hairMask, w * h);
   const foreheadSkinRgb = detectForeheadSkin(origData, w, h, lm);
 
-  // Build protected face oval mask (non-bangs): pull top forehead vertices slightly inward (~3.5% faceH)
-  // so hairline blends seamlessly while 100% of brows, eyes, nose, cheeks, lips, chin stay untouched!
-  const topSet = new Set([10, 338, 297, 67, 109]);
   const faceCenterX = (pLeftEdge.x + pRightEdge.x) * 0.5;
   const faceCenterY = (pForehead.y + pChin.y) * 0.5;
+
+  // Strict face oval (used ONLY inside the face for forehead skin hint during inpainting)
+  const strictFaceMask = rasterizePolyMask(w, h, FACE_OVAL.map(pt), Math.max(2, Math.round(faceW * 0.015)));
+
+  // Soft hairline face restoration mask:
+  // Pull upper forehead points down ~14% toward brows + softly feather so hair blends organically onto forehead skin!
+  const topSet = new Set([10, 338, 297, 332, 67, 109, 103]);
   const normalOvalPts = FACE_OVAL.map((idx) => {
     const p = pt(idx);
     if (topSet.has(idx)) {
       return {
-        x: p.x + (faceCenterX - p.x) * 0.04,
-        y: p.y + (faceCenterY - p.y) * 0.07
+        x: p.x + (faceCenterX - p.x) * 0.05,
+        y: p.y + (faceCenterY - p.y) * 0.14
       };
     }
     return p;
   });
-  const blurR = Math.max(2, Math.round(faceW * 0.018));
-  const normalFaceMask = rasterizePolyMask(w, h, normalOvalPts, blurR);
+  const blurSoft = Math.max(4, Math.round(faceW * 0.032));
+  const blurTight = Math.max(2, Math.round(faceW * 0.016));
+  const normalFaceMask = rasterizePolyMask(w, h, normalOvalPts, blurSoft);
 
-  // Build bangs protected face mask (eyebrows downward only, leaving forehead open for wispy bangs)
+  // Lower face (eyebrows downward) — ALWAYS 100% crisp untouched original pixels!
   const bangsPts = [...BROW_LINE.map(pt), ...LOWER_FACE_OVAL.map(pt)];
-  const bangsFaceMask = rasterizePolyMask(w, h, bangsPts, blurR);
+  const bangsFaceMask = rasterizePolyMask(w, h, bangsPts, blurTight);
 
-  // Build hair removal mask: dilated hair segmentation MINUS strict lower face (brows down)
+  // Hair removal mask: dilated hair segmentation MINUS strict lower face (brows downward)
   const softHair = new Float32Array(w * h);
   for (let i = 0; i < w * h; i++) {
-    softHair[i] = Math.max(0, Math.min(1, (hairMask[i] - 0.22) / 0.35));
+    softHair[i] = Math.max(0, Math.min(1, (hairMask[i] - 0.20) / 0.32));
   }
-  const dilR = Math.max(3, Math.round(Math.max(w, h) * 0.008));
+  const dilR = Math.max(4, Math.round(Math.max(w, h) * 0.009));
   let eraseMask = dilateFloat(softHair, w, h, dilR);
-  eraseMask = boxBlurFloat(eraseMask, w, h, Math.max(2, Math.round(dilR * 0.7)));
+  eraseMask = boxBlurFloat(eraseMask, w, h, Math.max(2, Math.round(dilR * 0.65)));
   for (let i = 0; i < w * h; i++) {
-    // Never erase eyes/brows/nose/mouth/chin
     eraseMask[i] *= (1 - bangsFaceMask[i]);
   }
 
-  // Run fast multi-scale pull-push inpainting to remove original hair cleanly
-  // Slightly wider face oval for skin-fill hint during inpainting so erased side-swept bangs over temples become skin, not background
-  const skinHintPts = FACE_OVAL.map((idx) => {
-    const p = pt(idx);
-    return { x: faceCenterX + (p.x - faceCenterX) * 1.05, y: faceCenterY + (p.y - faceCenterY) * 1.04 };
-  });
-  const skinHintMask = rasterizePolyMask(w, h, skinHintPts, blurR);
-  const cleanPixels = inpaintPullPush(origData, w, h, eraseMask, foreheadSkinRgb, skinHintMask);
+  // Always compute fast class-aware pull-push baseline (~20ms) as color-consistent prior,
+  // then run MI-GAN (MIT) for sharp neural texture while suppressing any Places2 color hallucinations!
+  const basePixels = inpaintClassAware(origData, w, h, eraseMask, faceSkinMask, strictFaceMask, foreheadSkinRgb);
+  let cleanPixels = basePixels;
+  try {
+    const miganPixels = await runMiganInpaint(origCanvas, origData, w, h, eraseMask);
+    if (miganPixels) {
+      cleanPixels = new Uint8ClampedArray(origData.length);
+      for (let i = 0; i < w * h; i++) {
+        const m = eraseMask[i];
+        const j = i * 4;
+        if (m < 0.02) {
+          cleanPixels[j] = origData[j]; cleanPixels[j + 1] = origData[j + 1]; cleanPixels[j + 2] = origData[j + 2]; cleanPixels[j + 3] = 255;
+          continue;
+        }
+        const mr = miganPixels[j], mg = miganPixels[j + 1], mb = miganPixels[j + 2];
+        const br = basePixels[j],  bg = basePixels[j + 1],  bb = basePixels[j + 2];
+        // Suppress random Places2 chroma hallucinations (e.g., sudden bright blue/red objects) where MI-GAN diverges wildly from surrounding color
+        const diff = (Math.abs(mr - br) + Math.abs(mg - bg) + Math.abs(mb - bb)) / 3;
+        const trust = diff < 34 ? 1.0 : Math.max(0.0, 1.0 - (diff - 34) / 38);
+        cleanPixels[j]     = Math.round(br * (1 - trust) + mr * trust);
+        cleanPixels[j + 1] = Math.round(bg * (1 - trust) + mg * trust);
+        cleanPixels[j + 2] = Math.round(bb * (1 - trust) + mb * trust);
+        cleanPixels[j + 3] = 255;
+      }
+    }
+  } catch (e) {
+    console.warn("MI-GAN run failed, using fallback:", e);
+  }
   const cleanBaseCanvas = document.createElement("canvas");
   cleanBaseCanvas.width = w; cleanBaseCanvas.height = h;
   cleanBaseCanvas.getContext("2d").putImageData(new ImageData(cleanPixels, w, h), 0, 0);
 
-  // Above the eyebrows, don't let old bangs/side-locks get painted back over the clean forehead/temples
-  const cleanNormalFaceMask = new Float32Array(w * h);
+  // Combine crisp lower face (eyes/brows/nose/mouth/jaw) with softly feathered upper forehead,
+  // excluding any old hair/bangs pixels above the eyebrows so old hair is never painted back!
+  const finalNormalFaceMask = new Float32Array(w * h);
   for (let i = 0; i < w * h; i++) {
     const upperHair = eraseMask[i] * (1 - bangsFaceMask[i]);
-    cleanNormalFaceMask[i] = normalFaceMask[i] * (1 - upperHair);
+    const upper = normalFaceMask[i] * (1 - upperHair);
+    finalNormalFaceMask[i] = Math.max(bangsFaceMask[i], upper);
   }
-  // Pre-build original face restoration layers
-  const faceRestoreNormal = buildFaceRestoreCanvas(origCanvas, cleanNormalFaceMask);
-  const faceRestoreBangs = buildFaceRestoreCanvas(origCanvas, bangsFaceMask);
 
   state.w = w; state.h = h;
   state.origCanvas = origCanvas;
   state.cleanBaseCanvas = cleanBaseCanvas;
-  state.faceRestoreNormal = faceRestoreNormal;
-  state.faceRestoreBangs = faceRestoreBangs;
-  state.geom = {
-    foreheadX: pForehead.x,
-    foreheadY: pForehead.y,
-    chinX: pChin.x,
-    chinY: pChin.y,
-    faceW, faceH, roll
-  };
+  state.faceRestoreNormal = buildFaceRestoreCanvas(origCanvas, finalNormalFaceMask);
+  state.faceRestoreBangs = buildFaceRestoreCanvas(origCanvas, bangsFaceMask);
+  state.geom = { anchorX, anchorY, headW, skullW, faceH, roll };
   state.detectedHairRgb = detectedHairRgb;
   state.activeColorId = "match";
   state.activeStyleId = "bob";
@@ -920,7 +1042,6 @@ async function saveResultPhoto() {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
-// Event wiring
 els.langBtn.addEventListener("click", () => {
   lang = lang === "zh" ? "en" : "zh";
   applyLang();
@@ -936,7 +1057,6 @@ els.btnNewPhoto.addEventListener("click", () => showSection("home"));
 els.inputCamera.addEventListener("change", (e) => handleFile(e.target.files[0]));
 els.inputPhoto.addEventListener("change", (e) => handleFile(e.target.files[0]));
 
-// Hold-to-compare (works with touch & mouse)
 const startHold = (e) => { e.preventDefault(); state.holdingOrig = true; renderResult(); };
 const endHold = () => { if (state.holdingOrig) { state.holdingOrig = false; renderResult(); } };
 els.btnCompare.addEventListener("pointerdown", startHold);
@@ -954,26 +1074,10 @@ els.btnTuneToggle.addEventListener("click", () => {
   els.btnTuneToggle.classList.toggle("active", !hidden);
 });
 
-els.sliderScale.addEventListener("input", () => {
-  state.tune.scale = parseFloat(els.sliderScale.value);
-  syncSliders();
-  renderResult();
-});
-els.sliderOffsetY.addEventListener("input", () => {
-  state.tune.offsetY = parseFloat(els.sliderOffsetY.value);
-  syncSliders();
-  renderResult();
-});
-els.sliderOffsetX.addEventListener("input", () => {
-  state.tune.offsetX = parseFloat(els.sliderOffsetX.value);
-  syncSliders();
-  renderResult();
-});
-els.btnResetTune.addEventListener("click", () => {
-  state.tune = { scale: 1.0, offsetY: 0, offsetX: 0 };
-  syncSliders();
-  renderResult();
-});
+els.sliderScale.addEventListener("input", () => { state.tune.scale = parseFloat(els.sliderScale.value); syncSliders(); renderResult(); });
+els.sliderOffsetY.addEventListener("input", () => { state.tune.offsetY = parseFloat(els.sliderOffsetY.value); syncSliders(); renderResult(); });
+els.sliderOffsetX.addEventListener("input", () => { state.tune.offsetX = parseFloat(els.sliderOffsetX.value); syncSliders(); renderResult(); });
+els.btnResetTune.addEventListener("click", () => { state.tune = { scale: 1.0, offsetY: 0, offsetX: 0 }; syncSliders(); renderResult(); });
 
 els.filterPills.addEventListener("click", (e) => {
   const btn = e.target.closest(".pill");
@@ -984,5 +1088,4 @@ els.filterPills.addEventListener("click", (e) => {
 });
 
 els.btnSave.addEventListener("click", saveResultPhoto);
-
 applyLang();
